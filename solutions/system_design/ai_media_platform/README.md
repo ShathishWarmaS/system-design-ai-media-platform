@@ -91,7 +91,7 @@ flowchart TB
         AudW[Audio Workers<br/>TTS / music]
     end
 
-    ModelReg[(Model Registry<br/>weights in blob store)]
+    ModelReg[(Model Registry - MLflow<br/>weights in blob store)]
     Blob[(Object Store<br/>generated media)]
     CDN[CDN]
     Notify[Notifier<br/>webhook / websocket]
@@ -390,7 +390,7 @@ flowchart TB
 | **Vector DB (RAG index)** | OpenSearch (k-NN), Aurora `pgvector`, or Pinecone/Weaviate on EKS | Vertex AI Vector Search (ScaNN), AlloyDB `pgvector`, or Weaviate on GKE | Vertex Vector Search (ScaNN) is fully managed ANN; self-host for cost control at scale |
 | **Cache (results, retrieval, KV)** | ElastiCache (Redis) | Memorystore (Redis) | Retrieval cache + result dedup + session state |
 | **Chunk / document store** | S3 + DynamoDB | Cloud Storage + Firestore | Raw text separate from vectors |
-| **Model registry (weights)** | S3 + ECR (images); SageMaker Model Registry | Cloud Storage + Artifact Registry; Vertex Model Registry | Weights in blob store, pulled to GPU on warm-load |
+| **Model registry + experiment tracking** | **MLflow** (self-hosted or SageMaker-managed) backed by S3 + ECR; SageMaker Model Registry | **MLflow** on GKE/Vertex backed by Cloud Storage + Artifact Registry; Vertex Model Registry | **MLflow** is the cloud-agnostic choice — tracks experiments, versions models, and stores weights in the blob store; workers resolve a model version from the MLflow registry and warm-load it onto the GPU |
 | **Embedding / LLM managed option** | Amazon Bedrock | Vertex AI (Gemini, embeddings) | Use managed inference to avoid running your own LLM fleet early on |
 | **Streaming (chat tokens, notifications)** | API Gateway WebSocket / AppSync | Cloud Run WebSockets / Firebase | SSE/WebSocket for token streaming |
 | **Pub/sub for completion events** | EventBridge + SNS | Pub/Sub + Eventarc | Fan-out completion to webhook + websocket + email |
@@ -402,11 +402,22 @@ flowchart TB
 
 | Workload | AWS instance | GCP instance | GPU | Why |
 |---|---|---|---|---|
-| **Video generation** (large diffusion, 80 GB) | p5.48xlarge (H100) / p4d (A100 80GB) | a3-highgpu (H100) / a2-ultragpu (A100 80GB) | H100 / A100 80GB | Big VRAM for long video diffusion; use spot/Spot VMs for batch tier |
-| **Image generation** (SDXL/Flux) | g5.xlarge–g5.12xlarge (A10G) | g2 (L4) | A10G / L4 | L4/A10G are cost-efficient for image inference; high throughput/$ |
-| **LLM + embeddings serving** | p4d/p5 or Inferentia2 (inf2) | a2/a3 or Cloud TPU v5e | A100/H100 or Inferentia/TPU | Continuous batching packs many streams; Inferentia2/TPU cut $/token |
-| **Audio (TTS/music)** | g5.xlarge (A10G) | g2 (L4) | A10G / L4 | Small models, cheap GPUs suffice |
-| **Control plane / ingestion (CPU)** | c7g/m7g (Graviton), Fargate | c3/e2, Cloud Run | none | ARM/Graviton for cheap CPU-bound parsing/chunking |
+| **Video generation** (large diffusion transformer) | p6-b200 (B200) / p5e (H200) / p5 (H100) | a4 (B200) / a3-ultragpu (H200) / a3-highgpu (H100) | **B200 / H200 / H100** | Video is the VRAM + compute hog. **H200's 141 GB HBM3e** holds longer clips / bigger batches than H100's 80 GB; **B200 (Blackwell)** roughly doubles throughput and adds FP4 for the newest models. Reserve B200/H200 for video and premium tiers |
+| **Image generation** (SDXL/Flux) | g6e (L40S) / g5 (A10G) | g2 (L4) | L40S / A10G / L4 | Image inference doesn't need Hopper/Blackwell — L4/L40S give the best throughput/$; keep the flagship GPUs for video/LLM |
+| **LLM + embeddings serving** | p5e (H200) / p5 (H100) / Inferentia2 (inf2) | a3-ultragpu (H200) / Cloud TPU v5e/v6e | **H200 / H100** or Inferentia2 / TPU | **H200's larger, faster HBM3e is ideal for KV-cache-bound LLM serving** — more concurrent streams per GPU. B200 for the largest models; Inferentia2/TPU as $/token cost levers |
+| **Audio (TTS/music)** | g6/g5 (L4/A10G) | g2 (L4) | L4 / A10G | Small models, cheap GPUs suffice |
+| **CPU preprocessing & control plane** | c7g/c8g (Graviton), Fargate | c3/c4 (Intel/AMD), Cloud Run | none | Dedicated CPU fleet — see below |
+
+**GPU generation cheat-sheet:** **H100** (80 GB HBM3) is the workhorse baseline. **H200** (141 GB HBM3e, ~1.4x memory bandwidth) is a drop-in upgrade that helps anything memory-bound — LLM KV-cache and long-video diffusion — with no code change. **B200** (Blackwell, ~2x H100 throughput, FP4/FP8, 192 GB) is the top tier for the heaviest video and largest LLMs; it's scarce and pricey, so pin it to premium/video pools and keep image/audio on L4/L40S.
+
+### CPU preprocessing — we handle this ourselves (don't burn GPU on it)
+
+A common mistake is doing prep work on the GPU box. **GPUs should only run model forward passes.** Everything around them is CPU work on a separate, cheap, aggressively-autoscaled fleet (Graviton/Fargate on AWS, Cloud Run/`c4` on GCP), decoupled by the queue so CPU and GPU scale independently:
+
+* **RAG ingestion (CPU-bound):** document download, format detection, **text extraction / OCR**, cleaning, **chunking** (token-aware splitting with overlap, respecting headings/structure), dedup, and language detection. Only the final **embedding** step touches a GPU (and even that can batch across many docs). Chunking millions of docs is pure CPU throughput — run it on Graviton for cost.
+* **Media pre/post-processing (CPU-bound):** input image/video **decode, resize, normalize** before generation; **thumbnail/preview generation**, **transcoding** (ffmpeg to H.264/H.265/AV1, HLS/DASH packaging), watermarking, and container muxing after generation. None of this needs a GPU (optionally NVENC hardware transcode only if volume is huge).
+* **Prompt-side CPU work:** tokenization, prompt assembly, safety pre-classification (small CPU models), and request validation happen before the job ever reaches a GPU worker.
+* **Why separate fleets:** ingestion is spiky and embarrassingly parallel; generation is GPU-bound and expensive. Splitting them means a burst of document uploads scales the cheap CPU pool without touching (or starving) the GPU pool, and a GPU worker never blocks on ffmpeg. Chunk/transcode jobs ride the same durable queue, so they're retryable and autoscale on backlog just like generation jobs.
 
 Capacity strategy on either cloud:
 
@@ -414,6 +425,18 @@ Capacity strategy on either cloud:
 * **Capacity reservations** (AWS ODCR / GCP reservations) or **EC2 Capacity Blocks for ML** to guarantee scarce H100s for peak windows.
 * **Cluster autoscaler + Karpenter (AWS)** / **GKE node auto-provisioning (GCP)** scale GPU node pools; **KEDA** scales pods on the custom GPU-seconds-backlog metric, not CPU.
 * **Multi-region** GPU pools (GPUs are supply-constrained); route jobs to whichever region has free capacity, honoring data residency.
+
+### Model lifecycle with MLflow (registry + versioning + rollout)
+
+Weights don't belong baked into worker images, and "which model version is live" must be auditable. We use **MLflow** as the cloud-agnostic control point for the model layer:
+
+* **Model Registry:** every model (`sdxl-1.0`, `flux-dev`, the TTS model, the embedding model, the served LLM) is a registered MLflow model with versioned stages (`Staging` → `Production` → `Archived`). The actual weights live in the blob store (S3 / Cloud Storage); MLflow holds the metadata, lineage, and pointer.
+* **Warm-load path:** a GPU worker boots, asks MLflow for the current `Production` version of the model it serves, pulls those weights from blob storage into VRAM, and reports ready. Promoting a new version in MLflow + a rolling restart is the entire model rollout — no fleet rebuild.
+* **Experiment tracking:** fine-tunes / LoRA adapters and eval runs are logged to MLflow (params, metrics, artifacts), so model quality is comparable across versions before promotion.
+* **Safe rollout:** because the registry is the single source of truth for "what's live," canary a new version to a fraction of the fleet, watch quality/latency metrics, then promote or roll back by flipping the MLflow stage.
+* **`model_id` in the `jobs` table maps to an MLflow model version**, so every generated asset is traceable to the exact weights that produced it — important for reproducibility, billing, and safety audits.
+
+MLflow runs as a service (backed by Postgres for its metadata + blob store for artifacts) on EKS/GKE; on AWS you can also use the managed **MLflow on SageMaker**, and Vertex/​SageMaker native registries are fine alternatives — MLflow is chosen here so the same MLOps workflow works identically on both clouds.
 
 ### Concrete data-plane flow, AWS example
 
@@ -426,7 +449,7 @@ flowchart TB
     API --> DDB[(DynamoDB / Aurora<br/>job state)]
     API --> SQS[[SQS priority queues]]
     SQS --> KEDA[KEDA + Karpenter<br/>scale on backlog]
-    KEDA --> GPU[EKS GPU nodes<br/>p5 / g5 spot+on-demand]
+    KEDA --> GPU[EKS GPU nodes<br/>p6-b200 / p5e / g6e<br/>spot+on-demand]
     GPU --> S3[(S3 media<br/>lifecycle to Glacier)]
     S3 --> CF
     GPU --> WS[API Gateway WebSocket<br/>completion push]
