@@ -369,6 +369,81 @@ flowchart TB
 * **Graceful degradation:** if the video pool is saturated, still serve image/audio/chat; if re-ranking is down, fall back to raw ANN results; if the LLM is overloaded, queue chat with a "thinking" state rather than erroring.
 * **Cost guardrails:** per-user and global spend caps; a runaway loop can't drain the GPU budget.
 
+## Step 5: Cloud implementation (AWS and GCP)
+
+> Map every abstract component to concrete managed services. In an interview, showing you can name the real building blocks — and *why* you'd pick one — is what separates a whiteboard sketch from a deployable design.
+
+### Component-to-service mapping
+
+| Component (abstract) | AWS | GCP | Notes / why |
+|---|---|---|---|
+| **Edge / CDN** (serve media) | CloudFront | Cloud CDN (+ Media CDN for video) | Signed URLs/cookies for private outputs; GCP **Media CDN** is purpose-built for large video egress |
+| **DNS + global routing** | Route 53 | Cloud DNS + Cloud Load Balancing | Latency-based routing to the nearest region |
+| **API Gateway / edge** | API Gateway or ALB + WAF | API Gateway / Apigee or HTTPS LB + Cloud Armor | WAF/Cloud Armor for rate-limit + DDoS at the edge |
+| **Control-plane compute (CPU, stateless APIs)** | EKS or ECS Fargate; Lambda for light endpoints | GKE or Cloud Run | Containerized, autoscaled, no GPUs — cheap tier |
+| **GPU worker fleet (data plane)** | EKS GPU node groups on EC2 P5/P4d/G5; or SageMaker Async Inference | GKE GPU node pools on A3/A2/G2; or Vertex AI Prediction | See GPU table below — this is the expensive tier |
+| **Job queue (priority, durable)** | SQS (+ separate queues per tier) or Amazon MQ | Pub/Sub or Cloud Tasks | Cloud Tasks gives per-queue rate control; SQS FIFO for ordering where needed |
+| **Async job orchestration** | Step Functions / SageMaker Async Inference | Workflows / Vertex AI Pipelines | For multi-stage video jobs (gen → upscale → encode) |
+| **Object store (media blobs)** | S3 (Standard → IA → Glacier) | Cloud Storage (Standard → Nearline → Coldline → Archive) | Lifecycle rules drive tiering; multipart/resumable uploads for video |
+| **Job DB (SQL, sharded)** | Aurora PostgreSQL (+ read replicas) | Cloud SQL for PostgreSQL or AlloyDB | AlloyDB/Aurora scale reads via replicas; shard by `user_id` |
+| **Metadata / high-write (likes, events)** | DynamoDB | Firestore / Bigtable | Bigtable for very high write throughput |
+| **Vector DB (RAG index)** | OpenSearch (k-NN), Aurora `pgvector`, or Pinecone/Weaviate on EKS | Vertex AI Vector Search (ScaNN), AlloyDB `pgvector`, or Weaviate on GKE | Vertex Vector Search (ScaNN) is fully managed ANN; self-host for cost control at scale |
+| **Cache (results, retrieval, KV)** | ElastiCache (Redis) | Memorystore (Redis) | Retrieval cache + result dedup + session state |
+| **Chunk / document store** | S3 + DynamoDB | Cloud Storage + Firestore | Raw text separate from vectors |
+| **Model registry (weights)** | S3 + ECR (images); SageMaker Model Registry | Cloud Storage + Artifact Registry; Vertex Model Registry | Weights in blob store, pulled to GPU on warm-load |
+| **Embedding / LLM managed option** | Amazon Bedrock | Vertex AI (Gemini, embeddings) | Use managed inference to avoid running your own LLM fleet early on |
+| **Streaming (chat tokens, notifications)** | API Gateway WebSocket / AppSync | Cloud Run WebSockets / Firebase | SSE/WebSocket for token streaming |
+| **Pub/sub for completion events** | EventBridge + SNS | Pub/Sub + Eventarc | Fan-out completion to webhook + websocket + email |
+| **Autoscaling signal / metrics** | CloudWatch + KEDA on EKS | Cloud Monitoring + KEDA/HPA on GKE | Scale GPU pools on **queue backlog in GPU-seconds**, custom metric |
+| **Secrets / auth** | Cognito + Secrets Manager + IAM | Identity Platform + Secret Manager + IAM | Per-service least-privilege roles (IRSA on EKS / Workload Identity on GKE) |
+| **Observability** | CloudWatch, X-Ray, Managed Grafana | Cloud Logging/Trace, Managed Prometheus + Grafana | Track GPU util %, queue age, tokens/sec, p99 |
+
+### GPU/CPU instance selection (the cost-critical choice)
+
+| Workload | AWS instance | GCP instance | GPU | Why |
+|---|---|---|---|---|
+| **Video generation** (large diffusion, 80 GB) | p5.48xlarge (H100) / p4d (A100 80GB) | a3-highgpu (H100) / a2-ultragpu (A100 80GB) | H100 / A100 80GB | Big VRAM for long video diffusion; use spot/Spot VMs for batch tier |
+| **Image generation** (SDXL/Flux) | g5.xlarge–g5.12xlarge (A10G) | g2 (L4) | A10G / L4 | L4/A10G are cost-efficient for image inference; high throughput/$ |
+| **LLM + embeddings serving** | p4d/p5 or Inferentia2 (inf2) | a2/a3 or Cloud TPU v5e | A100/H100 or Inferentia/TPU | Continuous batching packs many streams; Inferentia2/TPU cut $/token |
+| **Audio (TTS/music)** | g5.xlarge (A10G) | g2 (L4) | A10G / L4 | Small models, cheap GPUs suffice |
+| **Control plane / ingestion (CPU)** | c7g/m7g (Graviton), Fargate | c3/e2, Cloud Run | none | ARM/Graviton for cheap CPU-bound parsing/chunking |
+
+Capacity strategy on either cloud:
+
+* **Reserved/committed-use for the floor, on-demand for steady peaks, Spot/Spot VMs for the batch tier.** AWS **Spot** and GCP **Spot VMs** are 60–90% cheaper but preemptible — safe because video jobs are **checkpointed** and all jobs are **retryable** from the queue.
+* **Capacity reservations** (AWS ODCR / GCP reservations) or **EC2 Capacity Blocks for ML** to guarantee scarce H100s for peak windows.
+* **Cluster autoscaler + Karpenter (AWS)** / **GKE node auto-provisioning (GCP)** scale GPU node pools; **KEDA** scales pods on the custom GPU-seconds-backlog metric, not CPU.
+* **Multi-region** GPU pools (GPUs are supply-constrained); route jobs to whichever region has free capacity, honoring data residency.
+
+### Concrete data-plane flow, AWS example
+
+```mermaid
+flowchart TB
+    U[Client] --> R53[Route 53]
+    R53 --> CF[CloudFront + WAF]
+    CF --> ALB[ALB]
+    ALB --> API[EKS Fargate<br/>Job/Chat API]
+    API --> DDB[(DynamoDB / Aurora<br/>job state)]
+    API --> SQS[[SQS priority queues]]
+    SQS --> KEDA[KEDA + Karpenter<br/>scale on backlog]
+    KEDA --> GPU[EKS GPU nodes<br/>p5 / g5 spot+on-demand]
+    GPU --> S3[(S3 media<br/>lifecycle to Glacier)]
+    S3 --> CF
+    GPU --> WS[API Gateway WebSocket<br/>completion push]
+    API --> OS2[(OpenSearch k-NN<br/>vector search)]
+    API --> BR[Bedrock<br/>LLM + embeddings]
+    API --> EC[(ElastiCache<br/>retrieval + result cache)]
+```
+
+The GCP topology is the mirror image: **Cloud DNS → Cloud CDN/Media CDN + Cloud Armor → HTTPS LB → Cloud Run/GKE APIs → Pub/Sub → GKE GPU node pools (A3/G2, Spot) → Cloud Storage → Vertex Vector Search + Vertex AI (Gemini) → Memorystore**.
+
+### Choosing between them / hybrid
+
+* **GCP leans strong** for this workload: **Vertex AI Vector Search (ScaNN)** and **Media CDN** are unusually good fits for RAG + video egress, and **TPUs** offer a cost lever for LLM serving.
+* **AWS leans strong** on breadth and GPU availability: **Bedrock** for managed models, **Inferentia2** for cheap inference, the widest EC2 GPU catalog, and **EC2 Capacity Blocks** for guaranteed H100 access.
+* **Multi-cloud** is worth mentioning specifically because **GPU supply is the constraint** — running worker pools on both clouds (with a cloud-agnostic queue + Kubernetes) lets you burst wherever H100s are available. Keep the object store as the source of truth and replicate across clouds only for hot data to control egress cost.
+* **Egress is a real cost** for a media platform — CDN offload (>90% hit rate on immutable blobs) and keeping generation close to storage matter as much as GPU cost.
+
 ### Extensions to discuss if time allows
 
 * **Fine-tuning / LoRA per user** — store lightweight adapters in the Model Registry, hot-swap onto a base model at inference (adapter routing on the warm pool).
